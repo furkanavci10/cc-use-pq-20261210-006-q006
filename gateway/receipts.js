@@ -25,7 +25,7 @@ function acknowledgement(line) {
   return line;
 }
 
-function* rows(text, portIds) {
+function* rows(text, portIds, firstLine = 1) {
   const lines = text.split('\n');
   if (lines.at(-1) === '') {
     lines.pop();
@@ -34,13 +34,14 @@ function* rows(text, portIds) {
     throw new Error('发布记录数量超限');
   }
   for (const [index, line] of lines.entries()) {
-    const row = json(line, `发布记录第 ${index + 1} 行`);
+    const number = firstLine + index;
+    const row = json(line, `发布记录第 ${number} 行`);
     if (row?.kind === 'offer') {
-      yield { message: proposal(row, portIds), line: index + 1 };
+      yield { message: proposal(row, portIds), line: number };
     } else if (row?.kind === 'ack') {
-      yield { message: acknowledgement(row), line: index + 1 };
+      yield { message: acknowledgement(row), line: number };
     } else {
-      throw new Error(`发布记录第 ${index + 1} 行类别不支持`);
+      throw new Error(`发布记录第 ${number} 行类别不支持`);
     }
   }
 }
@@ -166,9 +167,9 @@ export class GatewayReceipts {
   }
 }
 
-export function captureReceipt(text, ports, receiptId) {
+export function captureReceipt(text, ports, receiptId, options = {}) {
   const records = { offer: null, ack: null };
-  for (const row of rows(text, ports)) {
+  for (const row of rows(text, ports, options.firstLine ?? 1)) {
     const { message } = row;
     if (message.id === receiptId) {
       const previous = records[message.kind];
@@ -181,12 +182,52 @@ export function captureReceipt(text, ports, receiptId) {
   return records;
 }
 
+function joinGateway(base, supplement, baseLines) {
+  const baseText = base.toString('utf8');
+  return utf8(Buffer.concat([
+    base,
+    Buffer.from(baseText && !baseText.endsWith('\n') ? '\n' : ''),
+    supplement,
+  ]), '发布回执');
+}
+
 export async function readGateway(root, manifest, origins) {
   const bytes = await readDeclared(root, manifest.gateway, MAX_GATEWAY);
   const gateway = new GatewayReceipts(manifest, origins);
   const ports = new Set(manifest.ports.map(({ index }) => index));
-  for (const { message } of rows(utf8(bytes, '发布回执'), ports)) {
-    gateway.add(message);
+  let baseText;
+  let rowsCount;
+  try {
+    baseText = utf8(bytes, '发布回执');
+    rowsCount = baseText === '' || baseText.endsWith('\n')
+      ? baseText.split('\n').length - 1
+      : baseText.split('\n').length;
+    for (const { message } of rows(baseText, ports)) {
+      gateway.add(message);
+    }
+  } catch (error) {
+    error.lines = rowsCount ?? 0;
+    throw error;
   }
-  return { sha256: manifest.gateway.sha256, ...gateway.finish() };
+  if (manifest.supplement) {
+    const extra = await readDeclared(root, manifest.supplement, MAX_GATEWAY);
+    try {
+      const text = joinGateway(bytes, extra, rowsCount);
+      for (const { message } of rows(text, ports, rowsCount + 1)) {
+        gateway.add(message);
+      }
+    } catch (error) {
+      if (error.lines !== undefined) {
+        error.lines = rowsCount + error.lines;
+      } else {
+        error.lines = rowsCount + (text ? text.split('\n').length : 0);
+      }
+      throw error;
+    }
+  }
+  return {
+    sha256: manifest.gateway.sha256,
+    supplementSha256: manifest.supplement?.sha256 ?? null,
+    ...gateway.finish(),
+  };
 }
